@@ -8,10 +8,14 @@ on:
     branches: [main]
 
 jobs:
-  release:
+  tests:
     if: >
       (github.event_name == 'push') ||
       (github.event_name == 'pull_request' && github.event.pull_request.merged == true)
+    uses: ./.github/workflows/tests.yml
+
+  release:
+    needs: tests
     runs-on: ubuntu-latest
 
     permissions:

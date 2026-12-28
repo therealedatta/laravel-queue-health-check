@@ -1,8 +1,8 @@
 name: Tests
 
+# pushes to main are tested by the release workflow, which waits for the result.
 on:
-  push:
-    branches: [main]
+  workflow_call:
   pull_request:
     branches: [main]
 
@@ -29,6 +29,10 @@ jobs:
 
   tests:
     runs-on: ubuntu-latest
+
+    # Laravel 10 and 11 have open advisories, so Composer refuses to install them.
+    env:
+      COMPOSER_NO_SECURITY_BLOCKING: 1
 
     strategy:
       fail-fast: true
