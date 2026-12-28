@@ -18,10 +18,22 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Delayed Queue Threshold (minutes)
+    |--------------------------------------------------------------------------
+    |
+    | The heartbeat waits its turn behind every other job. While the worker keeps
+    | finishing jobs, a late heartbeat means a busy queue and not a dead worker,
+    | so the alert waits until the queue is this far behind.
+    |
+    */
+    'delayed_after_minutes' => env('QUEUE_HEALTH_DELAYED_AFTER', 60),
+
+    /*
+    |--------------------------------------------------------------------------
     | State Directory
     |--------------------------------------------------------------------------
     |
-    | Where the heartbeat and the alert flag are kept. Defaults to
+    | Where the heartbeat, the last activity and the alert flag are kept. Defaults to
     | storage/app/queue-health, deliberately away from storage/logs: anything
     | that prunes logs would take the heartbeat with it, and a missing
     | heartbeat reads as a queue that never started.

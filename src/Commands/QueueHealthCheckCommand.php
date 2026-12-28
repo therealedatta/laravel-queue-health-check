@@ -13,6 +13,7 @@ use TheRealEdatta\QueueHealthCheck\Support\AlertFlag;
 use TheRealEdatta\QueueHealthCheck\Support\AlertState;
 use TheRealEdatta\QueueHealthCheck\Support\Heartbeat;
 use TheRealEdatta\QueueHealthCheck\Support\Settings;
+use TheRealEdatta\QueueHealthCheck\Support\WorkerActivity;
 use Throwable;
 
 class QueueHealthCheckCommand extends Command
@@ -24,6 +25,7 @@ class QueueHealthCheckCommand extends Command
     public function __construct(
         private Heartbeat $heartbeat,
         private AlertFlag $flag,
+        private WorkerActivity $activity,
     ) {
         parent::__construct();
     }
@@ -56,20 +58,82 @@ class QueueHealthCheckCommand extends Command
         $lastHeartbeat = $this->heartbeat->lastSeenAt();
 
         if ($lastHeartbeat === null) {
+            $this->checkMissingHeartbeat();
+
+            return;
+        }
+
+        $secondsSince = (int) $lastHeartbeat->diffInSeconds(now());
+
+        // heartbeats keep landing every few minutes on a queue that is hours behind,
+        // so the age of the last one says nothing about how long it had to wait.
+        $secondsBehind = max($secondsSince, $this->heartbeat->waitedSeconds());
+        $isDelayed = $secondsBehind >= Settings::delayedThresholdSeconds();
+        $minutesBehind = intdiv($secondsBehind, 60);
+
+        if ($secondsSince < Settings::downThresholdSeconds()) {
+            $isDelayed
+                ? $this->handleIssue(HealthIssue::Delayed, $minutesBehind)
+                : $this->handleRecovery();
+
+            return;
+        }
+
+        if (! $this->activity->isRecent()) {
+            $this->handleIssue(HealthIssue::Down, intdiv($secondsSince, 60));
+
+            return;
+        }
+
+        // the worker came back and is catching up: the incident stays open, without
+        // repeating its alert, until a heartbeat lands.
+        if ($this->flag->read()?->issue === HealthIssue::Down) {
+            return;
+        }
+
+        if ($isDelayed) {
+            $this->handleIssue(HealthIssue::Delayed, $minutesBehind);
+        }
+    }
+
+    /**
+     * Without a heartbeat to measure from, the open incident keeps the time: it is
+     * carried over when the issue changes so the wait is not counted from zero.
+     */
+    private function checkMissingHeartbeat(): void
+    {
+        $state = $this->flag->read();
+
+        if (! $this->activity->isRecent()) {
+            if ($state?->issue === HealthIssue::Delayed) {
+                $this->flag->write(new AlertState(HealthIssue::NoHeartbeat, $state->detectedAt, null, 0));
+            }
+
             $this->handleIssue(HealthIssue::NoHeartbeat);
 
             return;
         }
 
-        $secondsSince = $lastHeartbeat->diffInSeconds(now());
-
-        if ($secondsSince >= Settings::downThresholdSeconds()) {
-            $this->handleIssue(HealthIssue::Down, (int) floor($secondsSince / 60));
+        if ($state?->issue === HealthIssue::Delayed) {
+            $this->handleIssue(HealthIssue::Delayed);
 
             return;
         }
 
-        $this->handleRecovery();
+        if ($state?->issue !== HealthIssue::NoHeartbeat) {
+            $this->handleIssue(HealthIssue::NoHeartbeat);
+
+            return;
+        }
+
+        // already alerted: the worker started late and is catching up.
+        if ($state->alertCount > 0) {
+            return;
+        }
+
+        if ($state->detectedAt->diffInSeconds(now()) >= Settings::delayedThresholdSeconds()) {
+            $this->raiseAlert(new AlertState(HealthIssue::Delayed, $state->detectedAt, null, 0), null);
+        }
     }
 
     private function handleIssue(HealthIssue $issue, ?int $minutesSince = null): bool
@@ -159,6 +223,7 @@ class QueueHealthCheckCommand extends Command
         return match ($issue) {
             HealthIssue::NoHeartbeat => "Queue worker has not written any heartbeat in {$minutes} minutes",
             HealthIssue::Down => "Queue worker has been unresponsive for {$minutes} minutes",
+            HealthIssue::Delayed => "Queue worker is processing jobs but is running {$minutes} minutes behind",
             HealthIssue::SyncDriver => 'Queue health cannot be monitored because the queue connection uses the sync driver',
         };
     }
@@ -168,12 +233,14 @@ class QueueHealthCheckCommand extends Command
         $subject = match ($issue) {
             HealthIssue::NoHeartbeat => 'ALERT: Queue worker is not running',
             HealthIssue::Down => 'ALERT: Queue worker unresponsive',
+            HealthIssue::Delayed => 'WARNING: Queue is running behind',
             HealthIssue::SyncDriver => 'WARNING: Queue health is not being monitored',
         };
 
         $detail = $issue === HealthIssue::SyncDriver
             ? 'Point the monitored connection at a real queue driver and run a worker.'
-            : 'Last heartbeat: '.($this->heartbeat->lastSeenAt()?->toIso8601String() ?? 'never');
+            : 'Last heartbeat: '.($this->heartbeat->lastSeenAt()?->toIso8601String() ?? 'never')
+                ."\nLast finished job: ".($this->activity->lastSeenAt()?->toIso8601String() ?? 'never');
 
         $this->sendMail($subject, '⚠️ '.$this->alertMessage($issue, $minutes).".\n\n"
             .$detail."\nServer: ".$this->hostname());
@@ -184,6 +251,7 @@ class QueueHealthCheckCommand extends Command
         [$subject, $status] = match ($issue) {
             HealthIssue::NoHeartbeat => ['OK: Queue worker is running', '✅ Queue worker is running and health monitoring is now active.'],
             HealthIssue::Down => ['RECOVERED: Queue worker is back', '✅ Queue worker has recovered and is working normally.'],
+            HealthIssue::Delayed => ['RECOVERED: Queue is no longer delayed', '✅ The queue is back under the delay threshold.'],
             HealthIssue::SyncDriver => ['OK: Queue health is being monitored again', '✅ The queue connection no longer uses the sync driver.'],
         };
 

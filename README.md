@@ -8,7 +8,7 @@ It also covers the two cases a plain heartbeat check misses: a queue that has **
 
 1. The command `queue-health:check` runs on a cron schedule (configurable).
 2. Each run, it reads the last heartbeat timestamp written by the job.
-3. If the timestamp is older than `check_interval_minutes * 2` (minus 1 second), the queue is considered down.
+3. If the timestamp is older than `check_interval_minutes * 2` (minus 1 second) and the worker has not finished any other job in that time either, the queue is considered down. If it has, the queue is [busy, not down](#a-busy-queue).
 4. On first detection, a synchronous alert email is sent (not queued, since the queue is down).
 5. A `QueueHealthException` is reported via `report()`, which notifies any configured error tracking service (Bugsnag, Sentry, etc.) without interrupting the command flow.
 6. A flag file tracks the incident — by default only one alert per incident, but repeated alerts with backoff are supported.
@@ -21,6 +21,7 @@ It also covers the two cases a plain heartbeat check misses: a queue that has **
 |---|---|---|
 | `no_heartbeat` | there is no readable heartbeat file | after `check_interval_minutes * 2` (10 minutes by default) |
 | `down` | the heartbeat is older than `check_interval_minutes * 2` | immediately |
+| `delayed` | jobs keep finishing, but the last heartbeat waited in the queue, or is older than, `delayed_after_minutes` | immediately (60 minutes by default) |
 | `sync` | the monitored connection uses the `sync` driver | immediately |
 
 ### Right After Installing
@@ -32,6 +33,23 @@ The first run finds no heartbeat, so it opens a `no_heartbeat` incident **withou
 
 So a deploy that never starts a worker is caught on its own, with no manual step required. `queue-health:test` is still there if you want to verify the queue immediately.
 
+### A Busy Queue
+
+The heartbeat goes through the queue you monitor and waits its turn like any other job. A large batch can keep it waiting for a long time while the worker is doing exactly what it should.
+
+To tell that apart from a dead worker, the package also records when the monitored queue last finished a job, successfully or not. Jobs from other queues or connections do not count. When the heartbeat is late:
+
+- **No job has finished in the last `check_interval_minutes * 2`** → `down`, alerted right away.
+- **Jobs keep finishing** → nothing is sent until the queue is `QUEUE_HEALTH_DELAYED_AFTER` minutes behind. Then you get `WARNING: Queue is running behind`.
+
+Each heartbeat also records how long it waited in the queue. A queue that is hours behind can still deliver a heartbeat every few minutes, so `delayed` is raised from that wait too, and `RECOVERED: Queue is no longer delayed` is only sent once a heartbeat waited less than the threshold.
+
+The same applies before the first heartbeat: installing the package on a queue that already has a backlog does not raise `no_heartbeat` while jobs keep finishing, and the delay counts from the first check.
+
+If a worker comes back after an outage and starts on the backlog, the `down` incident stays open without repeating its alert until a heartbeat lands. If that heartbeat waited less than the threshold you get the recovery email; otherwise the incident becomes `delayed`.
+
+A single job that runs for longer than `check_interval_minutes * 2` still reads as `down`, because nothing finishes in the meantime. If you have jobs like that, raise `QUEUE_HEALTH_CHECK_INTERVAL` or run them on their own queue and worker.
+
 ### The sync Driver
 
 With the `sync` driver the heartbeat job would run inline inside the check command, so the queue would always look perfectly healthy. Instead of reporting a false green, the command refuses to monitor: it sends `WARNING: Queue health is not being monitored`, reports a `QueueHealthException` and dispatches no heartbeat.
@@ -40,11 +58,12 @@ Only the run that actually sends that warning exits with a non-zero status. Once
 
 ### State Files
 
-Both files live in `queue-health.storage_path`, which defaults to `storage/app/queue-health`:
+The files live in `queue-health.storage_path`, which defaults to `storage/app/queue-health`:
 
 | File | Purpose |
 |---|---|
-| `heartbeat` | ISO 8601 timestamp of the last successful job execution |
+| `heartbeat` | ISO 8601 timestamp of the last successful heartbeat job, and on a second line when it was dispatched |
+| `last-activity` | ISO 8601 timestamp of the last job of any kind the monitored queue finished, written at most every 10 seconds |
 | `alert-flag.json` | Incident state (`issue`, `detected_at`, `alerted_at`, `alert_count`). Exists only while the queue is unhealthy. |
 
 This is state, not logs, and it deliberately lives away from `storage/logs`: a `logrotate` rule or a `find storage/logs -mtime +7 -delete` that removed the heartbeat would look exactly like a queue that never started and trigger a false `no_heartbeat` alert. The filenames carry no `.log` extension for the same reason — a glob such as `storage/**/*.log` must not match them.
@@ -91,10 +110,11 @@ QUEUE_HEALTH_CHECK_INTERVAL=5
 | `QUEUE_HEALTH_ENABLED` | Master switch for the scheduled monitoring | `true` |
 | `QUEUE_HEALTH_ALERT_EMAIL` | Comma-separated list of email recipients | `null` (disabled) |
 | `QUEUE_HEALTH_CHECK_INTERVAL` | Minutes between checks, clamped to 1–59 | `5` |
+| `QUEUE_HEALTH_DELAYED_AFTER` | Minutes the heartbeat may wait behind other jobs before alerting, at least `check_interval_minutes * 2` | `60` |
 | `QUEUE_HEALTH_ALERT_REPEAT_INTERVAL` | Alert repeat interval in minutes (see below) | `null` (one alert per incident) |
 | `QUEUE_HEALTH_CONNECTION` | Queue connection to monitor | app default |
 | `QUEUE_HEALTH_QUEUE` | Queue name to monitor | connection default |
-| `QUEUE_HEALTH_STORAGE_PATH` | Directory for the heartbeat and the alert flag | `storage/app/queue-health` |
+| `QUEUE_HEALTH_STORAGE_PATH` | Directory for the state files | `storage/app/queue-health` |
 
 If `QUEUE_HEALTH_ALERT_EMAIL` is missing or empty, the package does nothing.
 
@@ -137,19 +157,22 @@ php artisan queue-health:status
 ```
 
 ```
-+-----------------------+----------------------------------------------------------+
-| Item                  | Value                                                    |
-+-----------------------+----------------------------------------------------------+
-| Status                | unresponsive                                             |
-| Recipients            | admin@example.com                                        |
-| Connection            | redis (redis)                                            |
-| Queue                 | default                                                  |
-| State directory       | /var/www/app/storage/app/queue-health                    |
-| Last heartbeat        | 2024-01-15T09:45:00+00:00 (15 minutes ago)               |
-| Considered down after | 10 minutes without a heartbeat                           |
-| Open incident         | down since 2024-01-15T09:48:00+00:00, 2 alert(s) sent    |
-| Next alert            | 2024-01-15T10:48:00+00:00 (48 minutes from now)          |
-+-----------------------+----------------------------------------------------------+
++--------------------------+-------------------------------------------------------+
+| Item                     | Value                                                 |
++--------------------------+-------------------------------------------------------+
+| Status                   | unresponsive                                          |
+| Recipients               | admin@example.com                                     |
+| Connection               | redis (redis)                                         |
+| Queue                    | default                                               |
+| State directory          | /var/www/app/storage/app/queue-health                 |
+| Last heartbeat           | 2024-01-15T09:45:00+00:00 (15 minutes ago)            |
+| Last heartbeat waited    | 0 minutes in the queue                                |
+| Last finished job        | 2024-01-15T09:46:00+00:00 (14 minutes ago)            |
+| Considered down after    | 10 minutes without a heartbeat                        |
+| Considered delayed after | 60 minutes, while jobs keep finishing                 |
+| Open incident            | down since 2024-01-15T09:48:00+00:00, 2 alert(s) sent |
+| Next alert               | 2024-01-15T10:48:00+00:00 (48 minutes from now)       |
++--------------------------+-------------------------------------------------------+
 ```
 
 It exits with a non-zero status when the queue is unhealthy, so it can be chained in a deploy check:
@@ -158,7 +181,7 @@ It exits with a non-zero status when the queue is unhealthy, so it can be chaine
 php artisan queue-health:status || echo "queue is not healthy"
 ```
 
-A freshly installed package has no heartbeat yet, and that is not a failure: `no_heartbeat` only fails once the grace period has passed, so using this as a deploy gate is safe on the very first run. A dead worker, a stale heartbeat and the `sync` driver all fail immediately.
+A freshly installed package has no heartbeat yet, and that is not a failure: `no_heartbeat` only fails once the grace period has passed, so using this as a deploy gate is safe on the very first run. A dead worker and the `sync` driver fail immediately. A busy queue passes until it counts as `delayed`.
 
 ## Manual Queue Test
 

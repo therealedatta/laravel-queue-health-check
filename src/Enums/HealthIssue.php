@@ -6,6 +6,7 @@ enum HealthIssue: string
 {
     case NoHeartbeat = 'no_heartbeat';
     case Down = 'down';
+    case Delayed = 'delayed';
     case SyncDriver = 'sync';
 
     /**

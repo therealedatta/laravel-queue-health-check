@@ -12,9 +12,13 @@ abstract class StateFile
     /**
      * The name this file carried before 1.4, when both files also lived in
      * storage/logs by default. It is adopted once so upgrading keeps the state
-     * instead of reading as a queue that never started. Can go away in 2.0.
+     * instead of reading as a queue that never started. Null for files that never
+     * had one. Can go away in 2.0.
      */
-    abstract protected function legacyFilename(): string;
+    protected function legacyFilename(): ?string
+    {
+        return null;
+    }
 
     public function path(): string
     {
@@ -53,7 +57,7 @@ abstract class StateFile
 
     private function adoptLegacyFile(): void
     {
-        if ($this->exists()) {
+        if ($this->legacyFilename() === null || $this->exists()) {
             return;
         }
 

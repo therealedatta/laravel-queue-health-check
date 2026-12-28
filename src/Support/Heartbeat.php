@@ -2,29 +2,32 @@
 
 namespace TheRealEdatta\QueueHealthCheck\Support;
 
-use Carbon\Carbon;
-use Throwable;
+use Carbon\CarbonInterface;
 
-class Heartbeat extends StateFile
+class Heartbeat extends TimestampFile
 {
-    public function write(): void
+    /**
+     * The second line, when the job was dispatched, tells how long it waited. It is
+     * missing in files and queued jobs that come from older versions.
+     */
+    public function write(?CarbonInterface $dispatchedAt = null): void
     {
-        $this->put(now()->toIso8601String());
+        $this->put(now()->toIso8601String().($dispatchedAt ? "\n".$dispatchedAt->toIso8601String() : ''));
     }
 
-    public function lastSeenAt(): ?Carbon
+    /**
+     * How long the last heartbeat waited in the queue, 0 when unknown.
+     */
+    public function waitedSeconds(): int
     {
-        $timestamp = $this->contents();
+        $lastSeenAt = $this->lastSeenAt();
+        $dispatchedAt = $this->timestampOnLine(1);
 
-        if ($timestamp === '') {
-            return null;
+        if ($lastSeenAt === null || $dispatchedAt === null) {
+            return 0;
         }
 
-        try {
-            return Carbon::parse($timestamp);
-        } catch (Throwable) {
-            return null;
-        }
+        return max($lastSeenAt->getTimestamp() - $dispatchedAt->getTimestamp(), 0);
     }
 
     protected function filename(): string

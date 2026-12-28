@@ -9,6 +9,7 @@ use TheRealEdatta\QueueHealthCheck\Support\AlertFlag;
 use TheRealEdatta\QueueHealthCheck\Support\AlertState;
 use TheRealEdatta\QueueHealthCheck\Support\Heartbeat;
 use TheRealEdatta\QueueHealthCheck\Support\Settings;
+use TheRealEdatta\QueueHealthCheck\Support\WorkerActivity;
 
 class QueueHealthStatusCommand extends Command
 {
@@ -19,6 +20,7 @@ class QueueHealthStatusCommand extends Command
     public function __construct(
         private Heartbeat $heartbeat,
         private AlertFlag $flag,
+        private WorkerActivity $activity,
     ) {
         parent::__construct();
     }
@@ -30,17 +32,19 @@ class QueueHealthStatusCommand extends Command
         $state = $this->flag->read();
         $disabled = ! Settings::enabled();
         $issue = $disabled ? null : $this->currentIssue($lastSeenAt);
-        $unhealthy = ! $disabled && $this->isUnhealthy($issue, $state);
-        $connection = Settings::connection() ?? config('queue.default');
+        $unhealthy = ! $disabled && $this->isUnhealthy($issue, $state, $lastSeenAt);
 
         $this->table(['Item', 'Value'], [
             ['Status', $disabled ? 'monitoring is disabled' : $this->statusLabel($issue, $unhealthy)],
             ['Recipients', $recipients === [] ? 'not configured, alerting is disabled' : implode(', ', $recipients)],
-            ['Connection', $connection.' ('.(Settings::connectionDriver() ?? 'unknown driver').')'],
-            ['Queue', Settings::queue() ?? 'default'],
+            ['Connection', Settings::connectionName().' ('.(Settings::connectionDriver() ?? 'unknown driver').')'],
+            ['Queue', Settings::queueName()],
             ['State directory', Settings::storagePath()],
             ['Last heartbeat', $this->moment($lastSeenAt)],
+            ['Last heartbeat waited', intdiv($this->heartbeat->waitedSeconds(), 60).' minutes in the queue'],
+            ['Last finished job', $this->moment($this->activity->lastSeenAt())],
             ['Considered down after', (Settings::checkIntervalMinutes() * 2).' minutes without a heartbeat'],
+            ['Considered delayed after', Settings::delayedAfterMinutes().' minutes, while jobs keep finishing'],
             ['Open incident', $this->incidentLabel($state)],
             ['Next alert', $this->nextAlertLabel($state)],
         ]);
@@ -51,12 +55,17 @@ class QueueHealthStatusCommand extends Command
     /**
      * A missing heartbeat is still normal on a fresh install, so the command only
      * fails once the grace period the check command itself waits has passed. That
-     * keeps it usable as a deploy gate on the very first run.
+     * keeps it usable as a deploy gate on the very first run. A busy queue is given
+     * the same margin the check command gives it before alerting.
      */
-    private function isUnhealthy(?HealthIssue $issue, ?AlertState $state): bool
+    private function isUnhealthy(?HealthIssue $issue, ?AlertState $state, ?CarbonInterface $lastSeenAt): bool
     {
         if ($issue === null) {
             return false;
+        }
+
+        if ($issue === HealthIssue::Delayed) {
+            return $this->secondsBehind($state, $lastSeenAt) >= Settings::delayedThresholdSeconds();
         }
 
         if ($issue !== HealthIssue::NoHeartbeat) {
@@ -78,14 +87,30 @@ class QueueHealthStatusCommand extends Command
         }
 
         if ($lastSeenAt === null) {
-            return HealthIssue::NoHeartbeat;
+            return $this->activity->isRecent() ? HealthIssue::Delayed : HealthIssue::NoHeartbeat;
         }
 
         if ($lastSeenAt->diffInSeconds(now()) >= Settings::downThresholdSeconds()) {
-            return HealthIssue::Down;
+            return $this->activity->isRecent() ? HealthIssue::Delayed : HealthIssue::Down;
         }
 
-        return null;
+        return $this->heartbeat->waitedSeconds() >= Settings::delayedThresholdSeconds()
+            ? HealthIssue::Delayed
+            : null;
+    }
+
+    /**
+     * Before the first heartbeat, the wait counts from when the check first missed it.
+     */
+    private function secondsBehind(?AlertState $state, ?CarbonInterface $lastSeenAt): int
+    {
+        if ($lastSeenAt !== null) {
+            return max((int) $lastSeenAt->diffInSeconds(now()), $this->heartbeat->waitedSeconds());
+        }
+
+        return in_array($state?->issue, [HealthIssue::NoHeartbeat, HealthIssue::Delayed], true)
+            ? (int) $state->detectedAt->diffInSeconds(now())
+            : 0;
     }
 
     private function statusLabel(?HealthIssue $issue, bool $unhealthy): string
@@ -96,6 +121,9 @@ class QueueHealthStatusCommand extends Command
                 ? 'no heartbeat, the worker is not running'
                 : 'no heartbeat yet, still within the grace period',
             HealthIssue::Down => 'unresponsive',
+            HealthIssue::Delayed => $unhealthy
+                ? 'delayed, jobs are finishing but the queue is running behind'
+                : 'busy, jobs are finishing and the heartbeat is waiting its turn',
             HealthIssue::SyncDriver => 'not monitored, the connection uses the sync driver',
         };
     }
@@ -117,7 +145,11 @@ class QueueHealthStatusCommand extends Command
         }
 
         if ($state->alertCount === 0) {
-            return $this->moment($state->detectedAt->copy()->addSeconds(Settings::downThresholdSeconds()));
+            $seconds = $this->activity->isRecent()
+                ? Settings::delayedThresholdSeconds()
+                : Settings::downThresholdSeconds();
+
+            return $this->moment($state->detectedAt->copy()->addSeconds($seconds));
         }
 
         $minutes = Settings::nextAlertIntervalMinutes($state->alertCount);

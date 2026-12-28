@@ -2,6 +2,7 @@
 
 namespace TheRealEdatta\QueueHealthCheck\Jobs;
 
+use Carbon\Carbon;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -17,8 +18,16 @@ class QueueHealthCheckJob implements ShouldQueue
 
     public int $backoff = 5;
 
+    // not promoted: jobs queued by an older version need the null default.
+    private ?string $dispatchedAt = null;
+
+    public function __construct()
+    {
+        $this->dispatchedAt = now()->toIso8601String();
+    }
+
     public function handle(Heartbeat $heartbeat): void
     {
-        $heartbeat->write();
+        $heartbeat->write($this->dispatchedAt === null ? null : Carbon::parse($this->dispatchedAt));
     }
 }

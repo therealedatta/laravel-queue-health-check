@@ -4,6 +4,8 @@ namespace TheRealEdatta\QueueHealthCheck\Support;
 
 class Settings
 {
+    private const DEFAULT_DELAYED_AFTER_MINUTES = 60;
+
     /**
      * Only an explicit false switches the package off; anything unrecognised
      * leaves the monitoring on rather than silently disabling it.
@@ -52,14 +54,45 @@ class Settings
         return static::nonEmptyString(config('queue-health.queue'));
     }
 
+    public static function connectionName(): ?string
+    {
+        return static::connection() ?? config('queue.default');
+    }
+
+    public static function queueName(): string
+    {
+        return static::queue()
+            ?? static::nonEmptyString(config('queue.connections.'.static::connectionName().'.queue'))
+            ?? 'default';
+    }
+
     public static function connectionDriver(): ?string
     {
-        return config('queue.connections.'.(static::connection() ?? config('queue.default')).'.driver');
+        return config('queue.connections.'.static::connectionName().'.driver');
     }
 
     public static function downThresholdSeconds(): int
     {
         return (static::checkIntervalMinutes() * 2 * 60) - 1;
+    }
+
+    /**
+     * How long the heartbeat may wait behind other jobs before it is worth an alert.
+     * Never less than what it takes to consider the queue down.
+     */
+    public static function delayedAfterMinutes(): int
+    {
+        $minutes = config('queue-health.delayed_after_minutes');
+
+        return max(
+            is_numeric($minutes) ? (int) $minutes : self::DEFAULT_DELAYED_AFTER_MINUTES,
+            static::checkIntervalMinutes() * 2,
+        );
+    }
+
+    public static function delayedThresholdSeconds(): int
+    {
+        return (static::delayedAfterMinutes() * 60) - 1;
     }
 
     public static function alertRepeatInterval(): ?string
